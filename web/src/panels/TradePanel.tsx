@@ -41,6 +41,7 @@ import { coins, pct, price, short, usd } from '../trade/format';
 import { fillEstimate } from '../trade/fill-estimate';
 import { countdown, fundingNow, type FundingNow } from '../trade/funding-now';
 import { Slider } from '../trade/Slider';
+import { minimumCoins, ticketAmount, ticketSize, type TicketUnit } from '../trade/ticket-size';
 import { orderLiq } from '../trade/liq';
 import { baseOf, freeFor, isSpot, isUsdc, netName, PAPER_ID, spotOn, SPOT_QUOTE, VENUE_INFO, VENUE_NAME, type AccountRef, type Network, type Venue, type AlgoSpec, type Kind, type OrderRequest } from '../trade/protocol';
 import { chartFor, elsewhere, pricesOf, productFor, tickerOf } from '../trade/names';
@@ -215,8 +216,6 @@ export function Unlock() {
   );
 }
 
-type Unit = 'usd' | 'coin';
-
 const OrderGuide = lazy(() => import('../trade/OrderGuide'));
 const GuideCarousel = lazy(() => import('../trade/OrderGuide').then((m) => ({ default: m.GuideCarousel })));
 
@@ -312,7 +311,7 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
   const data = () => (coin() ? state()?.assetData[coin()!] : undefined);
   const position = () => state()?.positions.find((p) => p.coin === coin() && p.size !== 0);
 
-  const [unit, setUnit] = createSignal<Unit>('usd');
+  const [unit, setUnit] = createSignal<TicketUnit>('usd');
   const [amount, setAmount] = createSignal('');
   const [limitPx, setLimitPx] = createSignal('');
   const [trigger, setTrigger] = createSignal('');
@@ -347,11 +346,17 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
     if (kind() === 'stop' && Number(trigger()) > 0) return stopLimit() && Number(limitPx()) > 0 ? Number(limitPx()) : Number(trigger());
     return mid();
   };
-  const size = () => {
-    const n = Number(amount());
-    if (!(n > 0)) return 0;
-    return unit() === 'coin' ? n : refPrice() > 0 ? n / refPrice() : 0;
-  };
+  const lev = () => spot() ? 0 : data()?.leverage ?? 0;
+  const size = () => ticketSize(Number(amount()), unit(), refPrice(), lev());
+  const minimum = () => info() ? minimumCoins(refPrice(), dec(), info()!.minUsd, reduce()) : 0;
+  // A margin amount belongs to this account and contract. Never carry it to spot or another account.
+  const contract = createMemo(() => `${a().id}|${coin()}`);
+  createEffect(on(contract, () => {
+    if (unit() === 'margin') {
+      setAmount('');
+      setUnit('usd');
+    }
+  }, { defer: true }));
   const worth = () => size() * refPrice();
   /** The size as sent: down to the coin's decimals, as every venue rounds it. */
   const sent = () => Math.floor(size() * 10 ** dec() + 1e-9) / 10 ** dec();
@@ -395,13 +400,11 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
     if (at !== null && !long && at > refPrice() * 10) return tl('none');
     return at === null ? (long && (info()?.maxLeverage ?? 0) > 0 ? tl('none') : '—') : price(at);
   };
-  /** The other unit, the same order: 100 USD becomes its coins at the price, and back, rather than nothing. */
-  const switchUnit = (to: Unit) => {
-    const n = Number(amount());
-    const px = refPrice();
+  /** Convert the current value before switching, so choosing margin never multiplies an existing order. */
+  const switchUnit = (to: TicketUnit) => {
+    const value = ticketAmount(worth(), to, refPrice(), lev(), dec());
+    setAmount(value > 0 ? inFull(Number(value.toPrecision(15))) : '');
     setUnit(to);
-    if (!(n > 0) || !(px > 0)) return setAmount('');
-    setAmount(to === 'coin' ? inFull(Math.floor((n / px) * 10 ** dec() + 1e-9) / 10 ** dec()) : String(Math.round(n * px * 100) / 100));
   };
   /** The saved order in the ticket (trade/OrderBoxes): its size filled in, its stop set by the side pressed. A size
    *  put in by hand lets it go, its stop with it. */
@@ -440,6 +443,10 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
     const top = topWorth();
     if (!(top > 0) || !(px > 0)) return;
     const worth = top * f;
+    if (unit() === 'margin') {
+      const margin = ticketAmount(worth, 'margin', px, lev(), dec());
+      return setAmount(margin > 0 ? inFull(margin) : '');
+    }
     setAmount(unit() === 'coin' ? inFull(Number((worth / px).toFixed(dec()))) : String(Math.floor(worth * 100) / 100));
   };
 
@@ -718,10 +725,13 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
           </label>
         </Show>
         <label class="om-field">
-          <span>{unit() === 'usd' ? tl('Order value') : tl('Qty')}</span>
+          <span>{unit() === 'margin' ? tl('Margin') : unit() === 'usd' ? tl('Order value') : tl('Qty')}</span>
           <input class="om-input num" inputmode="decimal" placeholder="0" value={amount()} onInput={(e) => (setBox(null), setAmount(e.currentTarget.value))} />
-          <select value={unit()} onChange={(e) => switchUnit(e.currentTarget.value as Unit)}>
+          <select aria-label={tl('Size unit')} value={unit()} onChange={(e) => switchUnit(e.currentTarget.value as TicketUnit)}>
             <option value="usd">USD</option>
+            <Show when={!spot()}>
+              <option value="margin" disabled={!(lev() > 0)}>{tl('Margin')} · {isUsdc(coin()!) ? 'USDC' : a().venue === 'binance' ? 'USDT' : 'USD'}</option>
+            </Show>
             <option value="coin">{baseOf(coin()!)}</option>
           </select>
         </label>
@@ -782,6 +792,16 @@ function Ticket(props: { panel: TradePanelState; account: AccountRef; market: st
             <OrderBoxes picked={box()} pick={pickBox} account={state()?.value ?? 0} top={topWorth()} stopOff={!!box() && !boxed()} />
           </Show>
         </div>
+        <Show when={unit() === 'margin' && !(lev() > 0)}>
+          <p class="om-note warn">{tl('Waiting for account leverage')}</p>
+        </Show>
+        <Show when={minimum() > 0 && !algo()}>
+          <p class="om-note num" classList={{ warn: size() > 0 && sent() < minimum(), dim: !(size() > 0 && sent() < minimum()) }}
+            data-tip="Estimated from the reference price, quantity precision and minimum order value. The exchange checks the final size.">
+            {tl('Est. minimum')} · {coins(minimum(), dec())} {baseOf(coin()!)} · {usd(minimum() * refPrice())}
+            <Show when={unit() === 'margin' && lev() > 0}> · {tl('Margin')} {usd(minimum() * refPrice() / lev())}</Show>
+          </p>
+        </Show>
         <Show when={estimate()}>
           {(e) => (
             <div class="om-est num" data-tip={tlf(a().network === 'testnet' ? "Walked down {0}'s testnet book, level by level, for this size. Past your {1} slippage guard the rest is cancelled." : "Walked down {0}'s book, level by level, for this size. Past your {1} slippage guard the rest is cancelled.", VENUE_NAME[a().venue], pct(e().guard, false))}>
